@@ -25,7 +25,8 @@ const sizeVal = document.getElementById("sizeVal");
 
 const COLORS = ["#e7402e", "#e67e22", "#f1c40f", "#2ecc71", "#3498db", "#9b59b6", "#000000", "#ffffff"];
 
-const frozenImg = new Image();
+let frozenImg = new Image();
+let captureId = 0, loadSequence = 0;
 let frozenNatW = 0, frozenNatH = 0;
 let frozenX = 0, frozenY = 0;  // this monitor's origin in virtual-desktop px
 let cssW = 0, cssH = 0, dpr = 1, sx = 1, sy = 1;
@@ -77,21 +78,20 @@ function clearCanvasHard() {
 }
 
 async function loadFrozen() {
-  ready = false;
-  clearCanvasHard();           // wipe any leftover frame from a previous capture
+  const sequence = ++loadSequence;
   let shot;
   try { shot = await invoke("get_frozen", { idx: IDX }); } catch (_) { return; }
-  // No shot for this window (fewer monitors than windows): stay hidden.
-  if (!shot) return;
-  const ok = await new Promise((res) => {
-    frozenImg.onload = () => res(true);
-    frozenImg.onerror = () => res(false);
-    frozenImg.crossOrigin = "anonymous"; // keep the canvas untainted for export
-    frozenImg.src = shot.url;
-  });
-  // A failed load must NOT report ready: showing this window would present a
-  // blank monitor. The backend's barrier timeout reveals the others.
-  if (!ok) return;
+  if (sequence !== loadSequence || !shot || shot.nonce === captureId) return;
+  ready = false;
+  clearCanvasHard();
+  const image = new Image();
+  image.crossOrigin = "anonymous";
+  image.src = shot.url;
+  try { await image.decode(); } catch (_) { return; }
+  if (sequence !== loadSequence || image.naturalWidth !== shot.width ||
+      image.naturalHeight !== shot.height) return;
+  frozenImg = image;
+  captureId = shot.nonce;
   frozenNatW = shot.width;
   frozenNatH = shot.height;
   frozenX = shot.x;
@@ -495,7 +495,7 @@ canvas.addEventListener("mousedown", (e) => {
     hint.style.display = "none";
     // Tell the other monitors' overlays to drop their selection: only one
     // monitor can own the selection at a time.
-    invoke("claim_overlay", { idx: IDX }).catch(() => {});
+    invoke("claim_overlay", { idx: IDX, nonce: captureId }).catch(() => {});
     positionUI();
     render();
     return;
@@ -518,7 +518,6 @@ window.addEventListener("mousemove", (e) => {
   const pt = { x: e.clientX, y: e.clientY };
   lastMouse = pt;
   mouseSeen = true;
-  ensureFocus();
   if (textDrag && textWrap) {
     const bw = textWrap.offsetWidth, bh = textWrap.offsetHeight;
     textPos.x = clamp(textDrag.ox + (pt.x - textDrag.mx), 0, Math.max(0, cssW - bw));
@@ -755,13 +754,20 @@ async function confirmNameSave() {
   } catch (_) { /* keep editor open on failure */ }
 }
 
+let copying = false;
 async function doCopy() {
-  if (!sel) return;
-  if (textInput) commitText();
+  if (!ready || !sel || selecting || moving || drawing || copying) return;
+  copying = true;
+  const nonce = captureId;
+  const selection = sel;
   try {
-    await invoke("copy_capture", await exportBytes());
-    resetState();
+    if (textInput) commitText();
+    const bytes = await exportBytes();
+    if (!ready || captureId !== nonce || selection !== sel) return;
+    await invoke("copy_capture", bytes, { headers: { "x-capture": String(nonce) } });
+    if (captureId === nonce) resetState();
   } catch (_) { /* keep editor open on failure */ }
+  finally { copying = false; }
 }
 
 // Hand the selection to the recorder in physical px relative to the frozen
@@ -884,7 +890,10 @@ window.addEventListener("keydown", (e) => {
     }
     if (e.code === "KeyZ") { e.preventDefault(); undo(); }
     else if (e.code === "KeyS") { e.preventDefault(); doSave(); }
-    else if (e.code === "KeyC") { e.preventDefault(); doCopy(); }
+    else if (e.code === "KeyC" && !e.altKey && !e.shiftKey) {
+      e.preventDefault();
+      if (!e.repeat && ready) invoke("overlay_copy", { nonce: captureId }).catch(() => {});
+    }
   }
 });
 
@@ -893,9 +902,8 @@ window.addEventListener("resize", resize);
 
 // ---------- focus ----------
 
-// An overlay the OS never handed keyboard focus to swallows every shortcut,
-// Escape first. The moment the pointer is over this window, take focus back.
-let focusAsk = 0;
+// Only a click transfers focus. Hovering another screen leaves the editor active.
+let focusAsk = -Infinity;
 function ensureFocus() {
   if (!ready || document.hasFocus()) return;
   const now = performance.now();
@@ -932,8 +940,13 @@ function clearLocal() {
 buildSwatches();
 if (listen) {
   listen("frozen-ready", () => loadFrozen());
+  listen("overlay-copy", (e) => {
+    if (e.payload !== captureId || textInput || !nameModal.classList.contains("hidden")) return;
+    doCopy();
+  });
   listen("overlay-claimed", (e) => {
-    if (e.payload !== IDX) clearLocal();
+    const [nonce, owner] = e.payload;
+    if (nonce === captureId && owner !== IDX) clearLocal();
   });
   // Escape reaching us from the backend: either the system-wide hook (this
   // window never got focus) or another overlay handing it to the one that

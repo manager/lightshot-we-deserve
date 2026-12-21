@@ -132,6 +132,7 @@ struct FrozenShot {
 }
 
 struct Frozen {
+    generation: u64,
     shots: Vec<FrozenShot>,
     nonce: u64,
 }
@@ -264,22 +265,22 @@ fn virtual_bounds() -> Result<(i32, i32, u32, u32), String> {
     Ok((min_x, min_y, (max_x - min_x) as u32, (max_y - min_y) as u32))
 }
 
-// Snapshot of every monitor's (x, y, width, height), sorted so two reads taken a
-// moment apart can be compared for equality. Used to tell whether the desktop
-// geometry has stopped moving after a wake / dock event.
-fn monitor_layout() -> Result<Vec<(i32, i32, u32, u32)>, String> {
-    let monitors = xcap::Monitor::all().map_err(|e| format!("Monitor::all failed: {e}"))?;
-    let mut layout: Vec<(i32, i32, u32, u32)> = monitors
-        .iter()
-        .map(|m| {
-            (
-                m.x().unwrap_or(0),
-                m.y().unwrap_or(0),
-                m.width().unwrap_or(0),
-                m.height().unwrap_or(0),
-            )
-        })
-        .collect();
+type Bounds = (i32, i32, u32, u32);
+
+fn bounds(m: &xcap::Monitor) -> Result<Bounds, String> {
+    let x = m.x().map_err(|e| e.to_string())?;
+    let y = m.y().map_err(|e| e.to_string())?;
+    let w = m.width().map_err(|e| e.to_string())?;
+    let h = m.height().map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 {
+        return Err("empty display bounds".into());
+    }
+    Ok((x, y, w, h))
+}
+
+fn monitor_layout() -> Result<Vec<Bounds>, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+    let mut layout = monitors.iter().map(bounds).collect::<Result<Vec<_>, _>>()?;
     layout.sort_unstable();
     Ok(layout)
 }
@@ -358,72 +359,50 @@ fn capture_full(dir: &PathBuf) -> Result<String, String> {
 }
 
 fn next_nonce() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::SeqCst)
 }
 
-// One capture attempt. Geometry and pixels are taken from the SAME enumeration
-// pass so they can't disagree within an attempt; the layout is then re-read and,
-// unless `force` is set, the attempt is rejected (Ok(None)) if it moved while we
-// were capturing — the tell-tale of an unsettled post-wake/dock desktop.
-fn grab_frozen_once(force: bool) -> Result<Option<Frozen>, String> {
+// A monitor can resume without changing its resolution or sending a session
+// event. Prime each output before sampling a multi-screen desktop, even when
+// the background watcher considered the previous layout clean.
+fn grab_frozen_once(prime: bool) -> Result<Option<Frozen>, String> {
+    let generation = DIRTY_GEN.load(Ordering::SeqCst);
     let monitors = xcap::Monitor::all().map_err(|e| format!("Monitor::all failed: {e}"))?;
     if monitors.is_empty() {
         return Err("no monitors found".to_string());
     }
 
-    // xcap's Monitor wraps a raw OS handle that is neither Send nor Sync, so the
-    // grabs can't be parallelized across threads — capture each screen in turn.
-    let mut placed: Vec<(i32, i32, image::RgbaImage)> = Vec::new();
-    let mut layout: Vec<(i32, i32, u32, u32)> = Vec::new();
+    let mut screens = Vec::new();
     for m in &monitors {
-        let x = m.x().unwrap_or(0);
-        let y = m.y().unwrap_or(0);
-        let (w, h) = (m.width().unwrap_or(0), m.height().unwrap_or(0));
-        layout.push((x, y, w, h));
-        match m.capture_image() {
-            Ok(img) => {
-                // A frame whose size disagrees with what the monitor reports is
-                // the "squeezed" capture Windows hands out while the display is
-                // still re-initializing after wake/dock — reject the attempt so
-                // the caller retries once it settles. NOTE: on the GDI path
-                // (our build) BitBlt always returns the requested size, so this
-                // check can never fire there; the event-driven dirty/clean
-                // generations above are the real staleness defense.
-                if !force && w != 0 && h != 0 && (img.width() != w || img.height() != h) {
-                    log(&format!(
-                        "monitor at ({x},{y}) reports {w}x{h} but frame is {}x{}; unsettled",
-                        img.width(),
-                        img.height()
-                    ));
-                    return Ok(None);
-                }
-                placed.push((x, y, img));
+        screens.push((bounds(m)?, m));
+    }
+    screens.sort_by_key(|s| s.0);
+    let layout: Vec<_> = screens.iter().map(|s| s.0).collect();
+    if prime && screens.len() > 1 {
+        for (_, m) in &screens {
+            drop(m.capture_image().map_err(|e| e.to_string())?);
+        }
+        #[cfg(windows)]
+        unsafe {
+            #[link(name = "dwmapi")]
+            extern "system" {
+                fn DwmFlush() -> i32;
             }
-            Err(e) => {
-                log(&format!("monitor capture failed at ({x},{y}): {e}"));
-                // Right after wake/unlock a monitor can refuse the grab while it
-                // re-initializes. Treat that like an unsettled layout so the
-                // caller retries, instead of silently shipping a composite with
-                // that screen missing.
-                if !force {
-                    return Ok(None);
-                }
+            if DwmFlush() < 0 {
+                std::thread::sleep(std::time::Duration::from_millis(32));
             }
         }
     }
-    if placed.is_empty() {
-        return Err("all monitor captures failed".to_string());
+    let mut placed = Vec::new();
+    for ((x, y, w, h), m) in screens {
+        let img = m.capture_image().map_err(|e| e.to_string())?;
+        if img.dimensions() != (w, h) {
+            return Ok(None);
+        }
+        placed.push((x, y, img));
     }
-    layout.sort_unstable();
-
-    // If the OS reports a different layout now than when we started, the desktop
-    // geometry was still shifting and the composite would be garbled — bail so
-    // the caller can retry once things settle.
-    if !force && layout != monitor_layout()? {
+    if layout != monitor_layout()? || generation != DIRTY_GEN.load(Ordering::SeqCst) {
         return Ok(None);
     }
 
@@ -450,6 +429,7 @@ fn grab_frozen_once(force: bool) -> Result<Option<Frozen>, String> {
     }
     log(&format!("frozen {} monitor frame(s)", shots.len()));
     Ok(Some(Frozen {
+        generation,
         shots,
         nonce: next_nonce(),
     }))
@@ -462,10 +442,12 @@ fn grab_frozen_once(force: bool) -> Result<Option<Frozen>, String> {
 // staleness can only be tracked by events, never detected from the frame; and
 // a plain boolean would lose an event that arrives mid-warm-up.
 static DIRTY_GEN: AtomicU64 = AtomicU64::new(1); // session start counts as dirty
+static LAST_DISPLAY_EVENT: AtomicU64 = AtomicU64::new(1);
 static CLEAN_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn mark_display_dirty(why: &str) {
-    DIRTY_GEN.fetch_add(1, Ordering::SeqCst);
+    let generation = DIRTY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    LAST_DISPLAY_EVENT.store(generation, Ordering::SeqCst);
     log(&format!("display marked dirty: {why}"));
 }
 
@@ -484,61 +466,34 @@ fn warm_up_if_dirty(context: &str) {
         return;
     }
     log(&format!("{context}: display dirty; taking a throwaway warm-up frame"));
-    match grab_frozen_once(true) {
+    match grab_frozen_once(false) {
         // Store the generation read BEFORE the grab: an event that lands
         // mid-grab keeps the display dirty instead of being lost.
-        Ok(_) => {
+        Ok(Some(_)) => {
             CLEAN_GEN.store(dirty, Ordering::SeqCst);
             // The throwaway is what forces the display re-init; give Windows
             // a beat to finish it before the caller takes the real frame.
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
+        Ok(None) => log("warm-up layout changed"),
         Err(e) => log(&format!("warm-up frame failed: {e}")),
     }
 }
 
-// After waking from sleep or (re)attaching a dock, Windows reports a shifting
-// monitor layout for up to ~1s; a capture taken then looks "caught mid-resize".
-// Retry until the layout reads stable, then fall back to a forced grab so a
-// screenshot is never blocked outright.
-fn grab_frozen_settled() -> Result<Frozen, String> {
-    const MAX_ATTEMPTS: u32 = 15;
-    for attempt in 1..=MAX_ATTEMPTS {
-        match grab_frozen_once(false) {
-            Ok(Some(frozen)) => {
-                if attempt > 1 {
-                    log(&format!("monitor layout settled after {attempt} attempts"));
-                }
-                return Ok(frozen);
+fn grab_frozen() -> Result<Frozen, String> {
+    let _guard = CAPTURE_LOCK.lock().unwrap();
+    for attempt in 1..=15 {
+        warm_up_if_dirty("area capture");
+        match grab_frozen_once(true) {
+            Ok(Some(shot)) if shot.generation == DIRTY_GEN.load(Ordering::SeqCst) => {
+                return Ok(shot);
             }
-            Ok(None) => log(&format!(
-                "monitor layout unsettled (attempt {attempt}/{MAX_ATTEMPTS}); retrying"
-            )),
-            Err(e) => return Err(e),
+            Err(e) => log(&format!("capture attempt {attempt} failed: {e}")),
+            _ => log("display changed during capture"),
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
-    log("monitor layout never settled; taking a best-effort capture");
-    grab_frozen_once(true)?.ok_or_else(|| "forced capture produced no frame".to_string())
-}
-
-fn grab_frozen() -> Result<Frozen, String> {
-    let _guard = CAPTURE_LOCK.lock().unwrap();
-    // A display event (unlock, re-plug) can land WHILE the shot is being taken;
-    // that frame can be stale even though every settle check passed when it
-    // started. Snapshot the generation first and redo the whole shot (warm-up
-    // included) if it moved. Bounded so the hotkey always answers.
-    let mut rounds = 0;
-    loop {
-        rounds += 1;
-        let gen_before = DIRTY_GEN.load(Ordering::SeqCst);
-        warm_up_if_dirty("area capture");
-        let shot = grab_frozen_settled()?;
-        if DIRTY_GEN.load(Ordering::SeqCst) == gen_before || rounds >= 3 {
-            return Ok(shot);
-        }
-        log("display changed mid-capture; retaking the shot");
-    }
+    Err("display layout did not settle".into())
 }
 
 // Windows brings a display up lazily after wake / re-dock: the first capture is
@@ -554,24 +509,62 @@ fn grab_frozen() -> Result<Frozen, String> {
 fn spawn_display_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut last = monitor_layout().unwrap_or_default();
-        // Consecutive failed warm-ups. After a few, fall back to a forced grab
-        // and call it clean, otherwise one permanently uncapturable monitor
-        // would make every future screenshot pay a throwaway frame.
-        let mut fails: u32 = 0;
+        let mut failed_generation = 0;
+        let mut failures = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(1000));
             let now = match monitor_layout() {
                 Ok(l) => l,
                 Err(_) => continue,
             };
-            if now != last {
+            let changed = now != last;
+            if changed {
                 last = now;
+            }
+            // A delayed wake can complete after the editor opens. Retake only
+            // an untouched capture. Never replace a selection or annotations.
+            let active = {
+                let state = app.state::<AppState>();
+                let frozen = state.frozen.lock().unwrap();
+                frozen.as_ref().map(|f| {
+                    let moved = !f.shots.iter().map(|s| (s.x, s.y, s.width, s.height))
+                        .eq(last.iter().copied());
+                    (f.nonce, moved || f.generation < LAST_DISPLAY_EVENT.load(Ordering::SeqCst))
+                })
+            };
+            if let Some((nonce, stale)) = active {
+                if stale && CLAIMED_OVERLAY.load(Ordering::SeqCst) == usize::MAX {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let b = OVERLAY_BARRIER.lock().unwrap();
+                        if b.shown && b.nonce == nonce && b.retries > 0
+                            && CLAIMED_OVERLAY.load(Ordering::SeqCst) == usize::MAX
+                        {
+                            let retries = b.retries - 1;
+                            drop(b);
+                            log("display changed before selection, refreshing capture");
+                            hide_overlay(&handle);
+                            start_freeze(&handle, retries);
+                        }
+                    });
+                }
+                continue;
+            }
+            if changed {
                 mark_display_dirty("monitor layout changed");
-                continue; // still moving — warm up only after two reads agree
+                continue;
             }
             let dirty = DIRTY_GEN.load(Ordering::SeqCst);
             if CLEAN_GEN.load(Ordering::SeqCst) >= dirty {
-                fails = 0;
+                continue;
+            }
+            // Stop background retries on a permanently unavailable display.
+            // A new display event or a user capture can try again.
+            if failed_generation != dirty {
+                failed_generation = dirty;
+                failures = 0;
+            }
+            if failures >= 5 {
                 continue;
             }
             // A full-desktop grab mid-recording could hiccup the video;
@@ -580,21 +573,17 @@ fn spawn_display_watcher(app: AppHandle) {
                 continue;
             }
             let _guard = CAPTURE_LOCK.lock().unwrap();
-            // Non-forced first: it refuses partial results (a monitor that
-            // failed to grab), which must stay dirty rather than count as
-            // warmed. The generation stored is the one read BEFORE grabbing.
-            match grab_frozen_once(fails >= 5) {
+            failures += 1;
+            // Only a complete warm-up can clear this generation.
+            match grab_frozen_once(false) {
                 Ok(Some(_)) => {
                     CLEAN_GEN.store(dirty, Ordering::SeqCst);
-                    fails = 0;
                     log("display warm-up capture done");
                 }
                 Ok(None) => {
-                    fails += 1;
                     log("display warm-up unsettled; will retry");
                 }
                 Err(e) => {
-                    fails += 1;
                     log(&format!("display warm-up capture failed: {e}"));
                 }
             }
@@ -614,9 +603,12 @@ fn spawn_session_watcher() {
     std::thread::spawn(|| unsafe {
         use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::Power::RegisterPowerSettingNotification;
+        use windows_sys::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
         use windows_sys::Win32::System::RemoteDesktop::WTSRegisterSessionNotification;
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+            DEVICE_NOTIFY_WINDOW_HANDLE, PBT_POWERSETTINGCHANGE,
             TranslateMessage, MSG, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WNDCLASSW,
         };
 
@@ -640,6 +632,10 @@ fn spawn_session_watcher() {
                     mark_display_dirty("session unlocked");
                     0
                 }
+                WM_POWERBROADCAST if wp == PBT_POWERSETTINGCHANGE as WPARAM => {
+                    mark_display_dirty("display power state changed");
+                    1
+                }
                 WM_POWERBROADCAST
                     if wp == PBT_APMRESUMESUSPEND || wp == PBT_APMRESUMEAUTOMATIC =>
                 {
@@ -656,9 +652,10 @@ fn spawn_session_watcher() {
                 // Device arrival/removal. A fast HDMI reconnect at the same
                 // resolution can slip past WM_DISPLAYCHANGE; the device-change
                 // broadcast still fires. False positives (USB sticks etc.)
-                // only cost one background warm-up frame.
+                // should not refresh an already visible capture.
                 WM_DEVICECHANGE if wp == DBT_DEVNODES_CHANGED => {
-                    mark_display_dirty("device change broadcast");
+                    DIRTY_GEN.fetch_add(1, Ordering::SeqCst);
+                    log("device change broadcast");
                     1
                 }
                 _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -702,6 +699,10 @@ fn spawn_session_watcher() {
         if hwnd.is_null() {
             log("session watcher: CreateWindowExW failed");
             return;
+        }
+        // Display sleep can leave the Windows session running and unlocked.
+        if RegisterPowerSettingNotification(hwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE) == 0 {
+            log("display power notification registration failed");
         }
         // NOTIFY_FOR_THIS_SESSION: lock/unlock of our own session only.
         if WTSRegisterSessionNotification(hwnd, 0) == 0 {
@@ -936,12 +937,20 @@ impl RegionGrabber {
 // ---------- windows ----------
 
 // Freezing the desktop can take a while right after wake (capture retries up
-// to ~1.2s), and the hotkey handler runs on the UI thread: grab on a worker
+// to several seconds), and the hotkey handler runs on the UI thread: grab on a worker
 // so the tray and windows never stall, and swallow repeat presses while a
 // grab is already in flight.
 static FREEZING: AtomicBool = AtomicBool::new(false);
 
 fn begin_area_capture(app: &AppHandle) {
+    if app.state::<AppState>().frozen.lock().unwrap().is_some() {
+        log("area capture already open");
+        return;
+    }
+    start_freeze(app, 2);
+}
+
+fn start_freeze(app: &AppHandle, retries: u8) {
     if FREEZING.swap(true, Ordering::SeqCst) {
         log("area capture already in progress; ignoring re-trigger");
         return;
@@ -952,7 +961,9 @@ fn begin_area_capture(app: &AppHandle) {
             Ok(shot) => {
                 *app.state::<AppState>().frozen.lock().unwrap() = Some(shot);
                 log("screen frozen for area capture");
-                show_overlay(&app);
+                FREEZING.store(false, Ordering::SeqCst);
+                show_overlay(&app, retries);
+                return;
             }
             Err(e) => log(&format!("freeze failed: {e}")),
         }
@@ -1008,6 +1019,7 @@ fn create_overlay_windows(app: &AppHandle) {
 // frame is painted, and they are all revealed together. Without it one monitor
 // pops while another is still loading (or broken and never shows at all).
 struct OverlayBarrier {
+    retries: u8,
     nonce: u64,          // capture this barrier belongs to; 0 = none
     eligible: Vec<usize>, // windows that were positioned successfully
     ready: Vec<usize>,   // windows whose JS reported painted
@@ -1015,6 +1027,7 @@ struct OverlayBarrier {
 }
 
 static OVERLAY_BARRIER: Mutex<OverlayBarrier> = Mutex::new(OverlayBarrier {
+    retries: 0,
     nonce: 0,
     eligible: Vec::new(),
     ready: Vec::new(),
@@ -1111,34 +1124,47 @@ fn dispatch_overlay_escape(app: &AppHandle) -> bool {
     }
 }
 
-// Reveal every painted overlay of this capture at once, focusing the one under
-// the cursor. The timeout path fires even if not everyone reported, so one
-// broken monitor can't hold the rest hostage forever.
+// Recheck physical placement after WebView loading and any DPI change.
 fn reveal_overlays(app: &AppHandle, nonce: u64, timeout: bool) {
-    let ready: Vec<usize> = {
+    let (ready, retries) = {
         let mut b = OVERLAY_BARRIER.lock().unwrap();
         if b.nonce != nonce || b.shown {
             return;
         }
-        if timeout {
-            if b.ready.is_empty() {
-                log("overlay barrier timeout with nothing ready; keeping hidden");
-                return;
-            }
-            log(&format!(
-                "overlay barrier timeout: revealing {}/{} windows",
-                b.ready.len(),
-                b.eligible.len()
-            ));
-        }
         b.shown = true;
-        b.ready.clone()
+        (b.ready.clone(), b.retries)
     };
+    let (generation, expected) = {
+        let state = app.state::<AppState>();
+        let guard = state.frozen.lock().unwrap();
+        let Some(f) = guard.as_ref().filter(|f| f.nonce == nonce) else { return };
+        (f.generation, f.shots.iter().map(|s| (s.x, s.y, s.width, s.height)).collect::<Vec<_>>())
+    };
+    let valid = ready.len() == expected.len()
+        && monitor_layout().as_ref().ok() == Some(&expected)
+        && expected.iter().enumerate().all(|(i, &(x, y, w, h))| {
+            let Some(win) = app.get_webview_window(&overlay_label(i)) else { return false };
+            win.outer_position().ok() == Some(PhysicalPosition::new(x, y))
+                && win.outer_size().ok() == Some(PhysicalSize::new(w, h))
+        })
+        && generation == DIRTY_GEN.load(Ordering::SeqCst);
+    if !valid {
+        log(&format!("overlay incomplete or moved (timeout={timeout}, retries={retries})"));
+        hide_overlay(app);
+        if retries > 0 {
+            start_freeze(app, retries - 1);
+        }
+        return;
+    }
     let cursor = cursor_pos();
-    let mut focused = false;
+    let mut focus_target = None;
     for i in &ready {
         if let Some(win) = app.get_webview_window(&overlay_label(*i)) {
-            let _ = win.show();
+            if let Err(e) = win.show() {
+                log(&format!("overlay {i} show failed: {e}"));
+                hide_overlay(app);
+                return;
+            }
             let inside = match (cursor, win.outer_position(), win.outer_size()) {
                 (Some((cx, cy)), Ok(pos), Ok(size)) => {
                     cx >= pos.x
@@ -1149,26 +1175,22 @@ fn reveal_overlays(app: &AppHandle, nonce: u64, timeout: bool) {
                 _ => false,
             };
             if inside {
-                let _ = win.set_focus();
-                focused = true;
+                focus_target = Some(*i);
             }
         }
     }
-    if !focused {
-        // Keyboard must land somewhere or Esc goes dead; fall back to the first.
-        if let Some(win) = ready
-            .first()
-            .and_then(|i| app.get_webview_window(&overlay_label(*i)))
-        {
-            let _ = win.set_focus();
-        }
+    // Showing another window can steal focus, so choose the target last.
+    if let Some(win) = focus_target.or_else(|| ready.first().copied())
+        .and_then(|i| app.get_webview_window(&overlay_label(i)))
+    {
+        let _ = win.set_focus();
     }
     // set_focus can be refused by the OS; the hook is the guarantee that Escape
     // still gets the user out of a capture they triggered by accident.
     set_escape_hook(app, true);
 }
 
-fn show_overlay(app: &AppHandle) {
+fn show_overlay(app: &AppHandle, retries: u8) {
     let state = app.state::<AppState>();
     let (nonce, geoms): (u64, Vec<(i32, i32, u32, u32)>) = {
         let guard = state.frozen.lock().unwrap();
@@ -1185,7 +1207,7 @@ fn show_overlay(app: &AppHandle) {
         return;
     }
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    if let Err(e) = app.run_on_main_thread(move || {
         let app = handle;
         let mut eligible = Vec::new();
         for (i, &(x, y, w, h)) in geoms.iter().enumerate() {
@@ -1216,12 +1238,10 @@ fn show_overlay(app: &AppHandle) {
             let _ = win.hide();
             i += 1;
         }
-        if eligible.is_empty() {
-            log("show_overlay: no overlay window could be positioned");
-            return;
-        }
+
         {
             let mut b = OVERLAY_BARRIER.lock().unwrap();
+            b.retries = retries;
             b.nonce = nonce;
             b.eligible = eligible;
             b.ready.clear();
@@ -1231,13 +1251,17 @@ fn show_overlay(app: &AppHandle) {
         // Every overlay stays hidden until its JS has painted its own frame
         // and called `overlay_ready`; they are then revealed together.
         let _ = app.emit("frozen-ready", ());
-        // Failsafe: if some webview never reports in, show what's ready.
+        // Retry if a webview never reports in.
         let app2 = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            reveal_overlays(&app2, nonce, true);
+            std::thread::sleep(std::time::Duration::from_millis(1600));
+            let handle = app2.clone();
+            let _ = app2.run_on_main_thread(move || reveal_overlays(&handle, nonce, true));
         });
-    });
+    }) {
+        log(&format!("overlay scheduling failed: {e}"));
+        *state.frozen.lock().unwrap() = None;
+    }
 }
 
 fn hide_overlay(app: &AppHandle) {
@@ -1502,13 +1526,27 @@ fn get_frozen(state: State<AppState>, idx: usize) -> Option<FrozenInfo> {
 // A selection can only live on one monitor at a time: when the user starts
 // dragging on one overlay, the others clear theirs.
 #[tauri::command]
-fn claim_overlay(app: AppHandle, idx: usize) {
+fn claim_overlay(app: AppHandle, idx: usize, nonce: u64) {
+    let b = OVERLAY_BARRIER.lock().unwrap();
+    if !b.shown || b.nonce != nonce || !b.ready.contains(&idx) {
+        return;
+    }
+    drop(b);
     CLAIMED_OVERLAY.store(idx, Ordering::SeqCst);
-    let _ = app.emit("overlay-claimed", idx);
+    let _ = app.emit("overlay-claimed", (nonce, idx));
 }
 
-// The overlay asks for keyboard focus back the moment the pointer moves over
-// it. Without focus every key it listens for is dead, Escape included.
+// Keep Ctrl+C local to the app so other applications retain copy.
+#[tauri::command]
+fn overlay_copy(app: AppHandle, nonce: u64) {
+    let owner = CLAIMED_OVERLAY.load(Ordering::SeqCst);
+    let b = OVERLAY_BARRIER.lock().unwrap();
+    if b.shown && b.nonce == nonce && b.ready.contains(&owner) {
+        drop(b);
+        let _ = app.emit_to(overlay_label(owner), "overlay-copy", nonce);
+    }
+}
+
 #[tauri::command]
 fn focus_overlay(app: AppHandle, window: tauri::WebviewWindow) {
     let _ = app.run_on_main_thread(move || {
@@ -1549,7 +1587,16 @@ fn save_capture(app: AppHandle, request: tauri::ipc::Request) -> Result<String, 
 }
 
 #[tauri::command]
-fn copy_capture(app: AppHandle, request: tauri::ipc::Request) -> Result<(), String> {
+fn copy_capture(app: AppHandle, window: tauri::WebviewWindow, request: tauri::ipc::Request) -> Result<(), String> {
+    let nonce = request.headers().get("x-capture")
+        .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    {
+        let b = OVERLAY_BARRIER.lock().unwrap();
+        let owner = CLAIMED_OVERLAY.load(Ordering::SeqCst);
+        if !b.shown || nonce != Some(b.nonce) || window.label() != overlay_label(owner) {
+            return Err("selection changed during copy".into());
+        }
+    }
     let bytes = request_png(&request)?;
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("decode failed: {e}"))?
@@ -1584,16 +1631,10 @@ fn overlay_ready(app: AppHandle, window: tauri::WebviewWindow, nonce: u64) {
         if b.nonce != nonce || !b.eligible.contains(&idx) {
             return;
         }
-        if !b.ready.contains(&idx) {
-            b.ready.push(idx);
-        }
-        if b.shown {
-            // Barrier already released (timeout path); this straggler just
-            // joins in late.
-            drop(b);
-            let _ = window.show();
+        if b.shown || b.ready.contains(&idx) {
             return;
         }
+        b.ready.push(idx);
         if b.ready.len() < b.eligible.len() {
             return;
         }
@@ -1922,7 +1963,9 @@ fn run() {
                 .next()
                 .and_then(|seg| seg.strip_suffix(".bmp"))
                 .and_then(|s| s.parse::<usize>().ok());
-            let shot = idx.and_then(|i| frozen.as_ref().and_then(|f| f.shots.get(i)));
+            let nonce = req.uri().path().split('/').nth(1).and_then(|v| v.parse::<u64>().ok());
+            let shot = frozen.as_ref().filter(|f| Some(f.nonce) == nonce)
+                .and_then(|f| f.shots.get(idx?));
             match shot {
                 Some(s) => tauri::http::Response::builder()
                     .header("Content-Type", "image/bmp")
@@ -2001,6 +2044,7 @@ fn run() {
             claim_overlay,
             focus_overlay,
             overlay_escape,
+            overlay_copy,
             cancel_area,
             start_recording,
             stop_recording,
